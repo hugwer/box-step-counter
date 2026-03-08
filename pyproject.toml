@@ -1,0 +1,14 @@
+[project]
+name = "box-step-counter"
+version = "0.1.0"
+description = "Box step-up rep counter using MediaPipe pose estimation"
+requires-python = ">=3.12"
+dependencies = [
+    "mediapipe>=0.10.32",
+    "numpy>=2.4.2",
+    "opencv-python>=4.13.0.92",
+    "pyside6>=6.10.2",
+]
+
+[project.scripts]
+box-step-counter = "main:main"
