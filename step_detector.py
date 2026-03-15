@@ -8,6 +8,7 @@ from config import (
     UP_THRESHOLD_FRACTION,
     ON_BOX_MARGIN_FRACTION,
     DOWN_THRESHOLD_FRACTION,
+    MIN_CALIB_RANGE,
     DEBOUNCE_FRAMES,
 )
 
@@ -69,6 +70,12 @@ class StepDetector:
         """Call this when the user is on the box and ready for phase 2."""
         self._box_calibrating = True
 
+    def reset_box_calibration(self):
+        """Discard box calibration samples and re-enter phase 2 trigger wait."""
+        self._box_calibration_samples = []
+        self._box_y = None
+        self._box_calibrating = False
+
     def update(self, shoulder_y: Optional[float], landmarks_visible: bool) -> bool:
         """
         Feed one frame's shoulder_y reading.
@@ -105,11 +112,27 @@ class StepDetector:
     def _handle_box_calibrating(self, shoulder_y: float) -> bool:
         self._box_calibration_samples.append(shoulder_y)
         if len(self._box_calibration_samples) >= CALIBRATION_FRAMES_BOX:
-            self._box_y = sum(self._box_calibration_samples) / len(self._box_calibration_samples)
+            candidate_box_y = sum(self._box_calibration_samples) / len(self._box_calibration_samples)
+            # Validate minimum height difference (box must be meaningfully higher than ground)
+            if abs(self._ground_y - candidate_box_y) < MIN_CALIB_RANGE:
+                # Range too small — reset box phase so caller can re-prompt
+                self.reset_box_calibration()
+                return False  # caller checks box_y is still None to detect failure
+            self._box_y = candidate_box_y
             self._compute_thresholds()
             self._state = DetectorState.GROUND
             self._box_calibrating = False
         return False
+
+    @property
+    def calib_range_too_small(self) -> bool:
+        """True if box calibration just failed due to insufficient height range."""
+        return (
+            not self._box_calibrating
+            and self._box_y is None
+            and self._ground_y is not None
+            and len(self._box_calibration_samples) == 0
+        )
 
     def _compute_thresholds(self):
         """Derive thresholds from both calibrated positions."""

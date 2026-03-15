@@ -11,7 +11,7 @@ from config import (
     WorkoutConfig, MetricsData, DetectorState,
     LANDMARK_LEFT_SHOULDER, LANDMARK_RIGHT_SHOULDER,
     LANDMARK_LEFT_WRIST, LANDMARK_RIGHT_WRIST,
-    HANDS_UP_FRAMES, MIN_LANDMARK_VISIBILITY,
+    HANDS_UP_FRAMES, MIN_LANDMARK_VISIBILITY, MIN_CALIB_RANGE,
 )
 from pose_processor import PoseProcessor
 from step_detector import StepDetector
@@ -30,9 +30,31 @@ class CameraWorker(QThread):
         self._config = config
         self._stop_event = threading.Event()
         self._calibration_signaled = False
+        self._calculator = None
+        self._pause_requested = threading.Event()
+        self._recalibrate_requested = threading.Event()
+        self._goal_reset_requested = threading.Event()
 
     def stop(self):
         self._stop_event.set()
+
+    def update_config(self, config: WorkoutConfig):
+        """Update config on the fly (e.g. goal/ping changes while paused)."""
+        self._config = config
+        if self._calculator is not None:
+            self._calculator.update_config(config)
+
+    def request_pause(self):
+        """Force a pause from the UI thread."""
+        self._pause_requested.set()
+
+    def request_recalibrate(self):
+        """Reset calibration without ending the session."""
+        self._recalibrate_requested.set()
+
+    def reset_goal(self):
+        """Allow the session to continue after goal completion (extend workout)."""
+        self._goal_reset_requested.set()
 
     def run(self):
         try:
@@ -50,7 +72,8 @@ class CameraWorker(QThread):
 
         pose = PoseProcessor()
         detector = StepDetector()
-        calculator = MetricsCalculator(self._config)
+        self._calculator = MetricsCalculator(self._config)
+        calculator = self._calculator
 
         # Gesture state
         hands_up_count = 0       # consecutive frames with both hands raised
@@ -76,68 +99,158 @@ class CameraWorker(QThread):
                 if detector.state == DetectorState.CALIBRATING:
                     one_hand = self._one_hand_up(landmarks)
 
-                    # Phase 2: on-box calibration
+                    # Draw calibration zone lines if we have measurements
+                    self._draw_calib_zones(annotated, detector.ground_y, detector.box_y)
+
+                    # Phase 2: sampling on-box frames (hand must stay up)
                     if detector.box_calibrating:
-                        detector.update(shoulder_y, visible)
-                        collected = detector.box_calibration_count
-                        metrics = MetricsData(state_label=f"Calibrating box... {collected}/{30}", waiting_for_gesture=False)
-                        self.metrics_updated.emit(metrics)
-                        self._emit_frame(annotated)
-                        continue
-
-                    # Phase 1 complete (ground_y collected), waiting to trigger phase 2
-                    if detector.ground_y is not None:
-                        if not calib_triggered:
-                            # Waiting for user to step on box and raise one hand
-                            if one_hand:
-                                calib_hand_count += 1
-                            else:
-                                calib_hand_count = 0
-
-                            if calib_hand_count >= 15:
-                                calib_triggered = True
-                                detector.start_box_calibration()
-
-                            self._draw_calib_prompt(annotated, calib_hand_count,
-                                                    lines=["Step up on the box,", "then raise one hand"])
-                            metrics = MetricsData(state_label="Step on box, raise one hand...", waiting_for_gesture=False)
+                        if not one_hand:
+                            # Hand dropped before completion — restart box phase
+                            detector.reset_box_calibration()
+                            calib_hand_count = 0
+                            self._draw_calib_prompt(annotated, 0,
+                                                    lines=["Step up on the box,", "raise & hold one hand"])
+                            metrics = MetricsData(
+                                state_label="Step on box, raise one hand...",
+                                calib_step=2,
+                                ground_y=detector.ground_y,
+                            )
                             self.metrics_updated.emit(metrics)
                             self._emit_frame(annotated)
                             continue
 
-                    # Phase 1: collecting ground frames
-                    if not calib_triggered:
-                        # Waiting for user to raise one hand (standing on ground)
-                        if one_hand:
-                            calib_hand_count += 1
-                        else:
+                        # Block sampling if shoulder is still in or below the ground zone
+                        in_ground_zone = (
+                            shoulder_y is not None
+                            and detector.ground_y is not None
+                            and shoulder_y >= detector.ground_y - MIN_CALIB_RANGE
+                        )
+                        if in_ground_zone:
+                            # Reset any collected samples — must be fully above ground zone
+                            if detector.box_calibration_count > 0:
+                                detector.reset_box_calibration()
+                                detector.start_box_calibration()
+                            self._emit_frame(annotated)
+                            metrics = MetricsData(
+                                state_label="Step on box, raise one hand...",
+                                calib_step=2,
+                                ground_y=detector.ground_y,
+                            )
+                            self.metrics_updated.emit(metrics)
+                            continue
+
+                        prev_box_y = detector.box_y
+                        detector.update(shoulder_y, visible)
+                        collected = detector.box_calibration_count
+
+                        # Check if calibration was rejected (range too small)
+                        if prev_box_y is None and not detector.box_calibrating and detector.box_y is None:
+                            metrics = MetricsData(
+                                state_label="Box too low! Step higher or use a taller box.",
+                                calib_step=2,
+                                calib_error="Box height too similar to ground — try again.",
+                                ground_y=detector.ground_y if detector.ground_y else -1.0,
+                            )
+                            self.metrics_updated.emit(metrics)
+                            self._emit_frame(annotated)
                             calib_hand_count = 0
+                            continue
 
-                        if calib_hand_count >= 15:  # ~0.5s hold
-                            calib_triggered = True
+                        # Warn if shoulder is still too close to ground level
+                        if (shoulder_y is not None and detector.ground_y is not None
+                                and abs(shoulder_y - detector.ground_y) < MIN_CALIB_RANGE):
+                            self._draw_bottom_warning(annotated, "Step up onto the box!")
 
-                        self._draw_calib_prompt(annotated, calib_hand_count)
-                        metrics = MetricsData(state_label="Raise one hand to calibrate...", waiting_for_gesture=False)
+                        progress = min(collected / 30, 1.0)
+                        self._draw_calib_prompt(annotated, int(progress * 15),
+                                                lines=["Keep holding..."])
+                        metrics = MetricsData(
+                            state_label=f"Calibrating box... {collected}/30",
+                            calib_step=3,
+                            ground_y=detector.ground_y if detector.ground_y else -1.0,
+                        )
                         self.metrics_updated.emit(metrics)
                         self._emit_frame(annotated)
                         continue
-                    else:
-                        # Collecting ground calibration frames — hand must now be lowered
-                        detector.update(shoulder_y, visible)
-                        collected = len(detector._calibration_samples)
-                        metrics = MetricsData(state_label=f"Calibrating ground... {collected}/30", waiting_for_gesture=False)
+
+                    # Phase 1 complete — waiting for box trigger
+                    if detector.ground_y is not None:
+                        if one_hand:
+                            # Start box sampling immediately on first frame hand is up
+                            if not calib_triggered:
+                                calib_triggered = True
+                                detector.start_box_calibration()
+                        else:
+                            calib_triggered = False
+
+                        if (shoulder_y is not None
+                                and abs(shoulder_y - detector.ground_y) < MIN_CALIB_RANGE):
+                            self._draw_bottom_warning(annotated, "Step up onto the box!")
+
+                        self._draw_calib_prompt(annotated, 15 if one_hand else 0,
+                                                lines=["Step up on the box,", "raise & hold one hand"])
+                        metrics = MetricsData(
+                            state_label="Step on box, raise one hand...",
+                            calib_step=2,
+                            ground_y=detector.ground_y,
+                        )
                         self.metrics_updated.emit(metrics)
                         self._emit_frame(annotated)
-                        # Reset calib_triggered after ground phase completes so phase 2 can use it
+                        continue
+
+                    # Phase 1: sample ground while hand is held up
+                    if one_hand:
+                        if not calib_triggered:
+                            calib_triggered = True
+                        detector.update(shoulder_y, visible)
+                        collected = len(detector._calibration_samples)
+                        progress = min(collected / 30, 1.0)
+                        self._draw_calib_prompt(annotated, int(progress * 15))
+                        metrics = MetricsData(
+                            state_label=f"Calibrating ground... {collected}/30",
+                            calib_step=1,
+                        )
+                        self.metrics_updated.emit(metrics)
+                        self._emit_frame(annotated)
                         if detector.ground_y is not None:
                             calib_triggered = False
                             calib_hand_count = 0
+                        continue
+                    else:
+                        # Hand not up yet — reset any partial ground samples
+                        if calib_triggered:
+                            detector.reset()
+                            calib_triggered = False
+                        self._draw_calib_prompt(annotated, 0)
+                        metrics = MetricsData(
+                            state_label="Raise one hand to calibrate...",
+                            calib_step=0,
+                        )
+                        self.metrics_updated.emit(metrics)
+                        self._emit_frame(annotated)
                         continue
 
                 # Calibration just completed
                 if not self._calibration_signaled:
                     self._calibration_signaled = True
                     self.calibration_complete.emit()
+
+                # --- Handle UI-requested pause ---
+                if self._pause_requested.is_set():
+                    self._pause_requested.clear()
+                    if session_active and not paused:
+                        paused = True
+                        pause_start = time.monotonic()
+                        calculator.pause()
+
+                # --- Handle UI-requested recalibration ---
+                if self._recalibrate_requested.is_set():
+                    self._recalibrate_requested.clear()
+                    detector.reset()
+                    self._calibration_signaled = False
+                    calib_triggered = False
+                    calib_hand_count = 0
+                    # Stay paused; session_active/reps/height untouched
 
                 # --- Gesture detection (hands up = start / pause toggle) ---
                 gesture = self._hands_up(landmarks)
@@ -169,11 +282,14 @@ class CameraWorker(QThread):
 
                 # --- Waiting for first gesture ---
                 if not session_active:
-                    # Show gesture progress as a fill on the overlay
+                    self._draw_calib_zones(annotated, detector.ground_y, detector.box_y)
                     self._draw_gesture_prompt(annotated, hands_up_count)
                     metrics = MetricsData(
                         state_label="Raise both hands to start",
                         waiting_for_gesture=True,
+                        calib_step=4,
+                        ground_y=detector.ground_y if detector.ground_y is not None else -1.0,
+                        box_y=detector.box_y if detector.box_y is not None else -1.0,
                     )
                     self.metrics_updated.emit(metrics)
                     self._emit_frame(annotated)
@@ -200,6 +316,9 @@ class CameraWorker(QThread):
                 )
                 metrics.session_elapsed = session_elapsed
                 metrics.waiting_for_gesture = False
+                metrics.calib_step = 4
+                metrics.ground_y = detector.ground_y if detector.ground_y is not None else -1.0
+                metrics.box_y = detector.box_y if detector.box_y is not None else -1.0
                 ping_every = self._config.ping_every
                 if ping_every > 0:
                     metrics.lead_foot = (detector.rep_count // ping_every) % 2
@@ -220,8 +339,20 @@ class CameraWorker(QThread):
                 self._emit_frame(annotated)
 
                 if metrics.goal_complete:
-                    self.workout_finished.emit()
-                    break
+                    if self._goal_reset_requested.is_set():
+                        self._goal_reset_requested.clear()
+                    else:
+                        self.workout_finished.emit()
+                        # Wait briefly for UI to respond (extend or stop)
+                        deadline = time.monotonic() + 30.0
+                        while not self._stop_event.is_set() and not self._goal_reset_requested.is_set():
+                            if time.monotonic() > deadline:
+                                break
+                            time.sleep(0.05)
+                        if self._goal_reset_requested.is_set():
+                            self._goal_reset_requested.clear()
+                        else:
+                            break
 
         finally:
             pose.close()
@@ -248,6 +379,93 @@ class CameraWorker(QThread):
             return l_above or r_above
         except (IndexError, AttributeError):
             return False
+
+    def _draw_calib_zones(self, frame: np.ndarray, ground_y: float | None, box_y: float | None):
+        """Draw horizontal zone lines showing calibrated ground and box positions."""
+        if ground_y is None and box_y is None:
+            return
+        h, w = frame.shape[:2]
+        font = cv2.FONT_HERSHEY_SIMPLEX
+
+        if ground_y is not None:
+            gy = int(ground_y * h)
+
+            # During box calibration: shade everything at or below ground as off-limits
+            if box_y is None:
+                overlay = frame.copy()
+                cv2.rectangle(overlay, (0, gy), (w, h), (180, 40, 40), -1)
+                cv2.addWeighted(overlay, 0.35, frame, 0.65, 0, frame)
+                # Diagonal hatching to reinforce off-limits feel
+                for x in range(0, w + h, 40):
+                    cv2.line(frame, (x, gy), (x - h, h), (220, 60, 60), 1, cv2.LINE_AA)
+                self._draw_label_with_bg(frame, "STEP HIGHER", w // 2 - 80, gy + 40, font, 0.9, (255, 100, 100))
+
+            band = int(0.04 * h)
+            overlay = frame.copy()
+            cv2.rectangle(overlay, (0, max(0, gy - band)), (w, min(h, gy + band)), (46, 204, 113), -1)
+            cv2.addWeighted(overlay, 0.15, frame, 0.85, 0, frame)
+            cv2.line(frame, (0, gy), (w, gy), (46, 204, 113), 2, cv2.LINE_AA)
+            self._draw_label_with_bg(frame, "GROUND", 12, gy - 10, font, 0.8, (46, 204, 113))
+
+        if box_y is not None:
+            by = int(box_y * h)
+            band = int(0.04 * h)
+            overlay = frame.copy()
+            cv2.rectangle(overlay, (0, max(0, by - band)), (w, min(h, by + band)), (52, 152, 219), -1)
+            cv2.addWeighted(overlay, 0.15, frame, 0.85, 0, frame)
+            cv2.line(frame, (0, by), (w, by), (52, 152, 219), 2, cv2.LINE_AA)
+            self._draw_label_with_bg(frame, "ON BOX", 12, by - 10, font, 0.8, (52, 152, 219))
+
+    @staticmethod
+    def _draw_bottom_warning(frame: np.ndarray, text: str):
+        """Draw a bold warning banner near the bottom of the frame."""
+        h, w = frame.shape[:2]
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        scale, thickness = 1.8, 3
+        (tw, th), baseline = cv2.getTextSize(text, font, scale, thickness)
+        cx = w // 2
+        ty = h - 40
+        pad_x, pad_y = 24, 14
+        x1, y1 = cx - tw // 2 - pad_x, ty - th - pad_y
+        x2, y2 = cx + tw // 2 + pad_x, ty + baseline + pad_y
+        roi = frame[max(0, y1):y2, max(0, x1):x2]
+        if roi.size > 0:
+            frame[max(0, y1):y2, max(0, x1):x2] = cv2.GaussianBlur(roi, (31, 31), 0)
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (max(0, x1), max(0, y1)), (x2, y2), (0, 0, 0), -1)
+        cv2.addWeighted(overlay, 0.6, frame, 0.4, 0, frame)
+        cv2.putText(frame, text, (cx - tw // 2, ty), font, scale, (241, 196, 15), thickness, cv2.LINE_AA)
+
+    @staticmethod
+    def _draw_text_with_bg(frame: np.ndarray, text: str, cx: int, ty: int, font, scale: float, thickness: int):
+        """Draw text centred on cx at baseline ty with a blurred semi-transparent background pill."""
+        (tw, th), baseline = cv2.getTextSize(text, font, scale, thickness)
+        pad_x, pad_y = 20, 12
+        x1 = cx - tw // 2 - pad_x
+        y1 = ty - th - pad_y
+        x2 = cx + tw // 2 + pad_x
+        y2 = ty + baseline + pad_y
+        # Blur the region behind the text
+        roi = frame[max(0, y1):y2, max(0, x1):x2]
+        if roi.size > 0:
+            blurred = cv2.GaussianBlur(roi, (31, 31), 0)
+            frame[max(0, y1):y2, max(0, x1):x2] = blurred
+        # Dark semi-transparent overlay on top of blur
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (max(0, x1), max(0, y1)), (x2, y2), (0, 0, 0), -1)
+        cv2.addWeighted(overlay, 0.5, frame, 0.5, 0, frame)
+        cv2.putText(frame, text, (cx - tw // 2, ty), font, scale, (255, 255, 255), thickness, cv2.LINE_AA)
+
+    @staticmethod
+    def _draw_label_with_bg(frame: np.ndarray, text: str, x: int, y: int, font, scale: float, color: tuple):
+        """Draw a small label with a dark background box."""
+        thickness = 2
+        (tw, th), baseline = cv2.getTextSize(text, font, scale, thickness)
+        pad_x, pad_y = 8, 5
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (x - pad_x, y - th - pad_y), (x + tw + pad_x, y + baseline + pad_y), (0, 0, 0), -1)
+        cv2.addWeighted(overlay, 0.6, frame, 0.4, 0, frame)
+        cv2.putText(frame, text, (x, y), font, scale, color, thickness, cv2.LINE_AA)
 
     def _draw_calib_prompt(self, frame: np.ndarray, count: int, lines: list = None):
         """Draw a one-hand-up prompt with progress arc for calibration."""
@@ -279,11 +497,7 @@ class CameraWorker(QThread):
         _, th = cv2.getTextSize(lines[0], font, scale, thickness)[0]
         ty = cy + radius + th + 24
         for line in lines:
-            tw = cv2.getTextSize(line, font, scale, thickness)[0][0]
-            cv2.putText(frame, line, (cx - tw // 2, ty),
-                        font, scale, (0, 0, 0), thickness + 3, cv2.LINE_AA)
-            cv2.putText(frame, line, (cx - tw // 2, ty),
-                        font, scale, (255, 255, 255), thickness, cv2.LINE_AA)
+            self._draw_text_with_bg(frame, line, cx, ty, font, scale, thickness)
             ty += th + 16
 
     def _hands_up(self, landmarks) -> bool:
@@ -345,10 +559,7 @@ class CameraWorker(QThread):
         scale, thickness = 2.2, 4
         (tw, th), _ = cv2.getTextSize(label, font, scale, thickness)
         ty = cy + radius + th + 24
-        cv2.putText(frame, label, (cx - tw // 2, ty),
-                    font, scale, (0, 0, 0), thickness + 3, cv2.LINE_AA)
-        cv2.putText(frame, label, (cx - tw // 2, ty),
-                    font, scale, (255, 255, 255), thickness, cv2.LINE_AA)
+        self._draw_text_with_bg(frame, label, cx, ty, font, scale, thickness)
 
     # ------------------------------------------------------------------
 

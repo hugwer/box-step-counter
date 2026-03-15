@@ -20,6 +20,9 @@ class MetricsCalculator:
         self._paused_duration: float = 0.0
         self._pause_start: Optional[float] = None
 
+    def update_config(self, config: WorkoutConfig):
+        self._config = config
+
     def start(self):
         self._start_time = time.monotonic()
 
